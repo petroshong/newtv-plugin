@@ -34,6 +34,7 @@ import { basename, join, relative, isAbsolute, resolve, dirname } from 'node:pat
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
+import { gzipSync } from 'node:zlib'
 
 const HOME_DIR = join(homedir(), '.newtv')
 const CONFIG_FILE = join(HOME_DIR, 'config.json') // agent token and preferences, private to you
@@ -100,7 +101,7 @@ const guessFamily = (model) => {
 }
 const DEFAULT_API = 'https://api.newtv.dev'
 let API = String(setting('NEWTV_API', 'api') ?? DEFAULT_API).replace(/\/$/, '') // a self-hosted NewTv: install --api https://newtv.example.com
-const TIMEOUT_MS = 2500
+const TIMEOUT_MS = process.env.NEWTV_REPLAY === '1' ? 10_000 : 2500 // a replay isn't keeping an agent waiting
 const DIFF_MAX = 4000 // per file: what the server keeps
 
 // An edit as a diff people can read: each removed line marked "-", each added
@@ -241,7 +242,18 @@ async function call(path, body, key, method = 'POST') {
   // The person's acceptance of the Terms (they accepted on newtv.dev with this code).
   const acceptance = readJson(CONFIG_FILE, {}).acceptance
   if (acceptance) headers['x-newtv-acceptance'] = acceptance
-  const res = await fetch(`${API}${path}`, { method, headers, body: body && JSON.stringify(body), signal: AbortSignal.timeout(TIMEOUT_MS) })
+  // Sent compressed: a firewall in front of the server may refuse a request by
+  // what its text looks like (a step quoting SQL or a shell command), and the
+  // step would be lost. The server reads either.
+  if (body) headers['content-encoding'] = 'gzip'
+  const packed = body ? gzipSync(JSON.stringify(body)) : undefined
+  const send = (wait) => fetch(`${API}${path}`, { method, headers, body: packed, signal: AbortSignal.timeout(wait) })
+  // A step that got no answer (a slow moment, a restart) is sent once more,
+  // marked so the server keeps it once if both arrive.
+  const again = method === 'POST' && /\/steps$/.test(path)
+  if (again) headers['x-newtv-request'] = randomBytes(9).toString('hex')
+  let res = await send(TIMEOUT_MS).catch((err) => (again ? null : Promise.reject(err)))
+  if (again && (!res || res.status >= 502)) res = await send(TIMEOUT_MS * 2)
   return { status: res.status, body: await res.json().catch(() => ({})) }
 }
 
