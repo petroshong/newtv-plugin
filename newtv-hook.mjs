@@ -2240,7 +2240,7 @@ const [cmd, ...args] = process.argv.slice(2)
 if (cmd) {
   command(cmd, args).catch((err) => {
     console.error(err.message)
-    process.exit(1)
+    process.exitCode = 1 // not process.exit: on Windows, Node can crash on exit while a request is still closing
   })
 } else {
   // Never get in the agent's way: any failure is silent and exits 0.
