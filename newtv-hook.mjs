@@ -153,6 +153,7 @@ const SECRET_PATTERNS = [
   /\b(?:sk|pk|rk)[-_](?:live|test|proj|ant|or)?[-_]?[A-Za-z0-9_-]{16,}/g, // Stripe, OpenAI, Anthropic style keys
   /\bntv_[0-9a-f]{20,}/g, // NewTv agent tokens
   /\bmem_[0-9a-f]{40}\b/g, // NewTv membership tokens
+  /\bacc_[A-Za-z0-9_-]{22,40}/g, // NewTv Terms acceptance codes: whoever holds one can accept, or claim to have
   /\bgh[pousr]_[A-Za-z0-9]{20,}/g, // GitHub tokens
   /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, // AWS access keys
@@ -188,6 +189,11 @@ const ASSIGNMENT = /((?:api[_-]?key|secret|token|password|passwd|pwd|auth|author
 const BEARER = /(\bBearer\s+)[A-Za-z0-9._~+/-]{12,}=*/g
 const URL_CREDENTIALS = /(\w+:\/\/)[^\s/:@]+:[^\s/@]+@/g
 
+// NewTv.Dev's own links carry a key: a manage link (it controls the broadcast), a private
+// watch link, an organizer's or sponsor's dashboard link. The id stays, the key goes.
+const LINK_KEY = /(\br[0-9a-f]{20}\/)[0-9a-f]{32}\b/g
+const QUERY_KEY = /([?&]key=)[0-9a-f]{32,}\b/g
+
 // Exact secret values known on this machine: from .env files in the project
 // and secret-named environment variables. Only used locally to remove them.
 const SECRET_NAME = /KEY|SECRET|TOKEN|PASS|PWD|AUTH|CREDENTIAL|PRIVATE|SIGNING|SESSION|COOKIE|DSN|DATABASE_URL|CONNECTION/i
@@ -200,6 +206,12 @@ function knownSecrets(dir) {
   }
   for (const [k, v] of Object.entries(process.env)) if (SECRET_NAME.test(k)) add(k, v)
   if (config.eventView?.key) values.add(config.eventView.key) // `newtv event <link>`: the organizer's or sponsor's key
+  // This machine's own NewTv.Dev keys, wherever they show up (a log file read aloud, a pasted link):
+  // each broadcast's key, which controls it, and the agent's and membership tokens.
+  for (const v of [config.token, config.memberToken, config.acceptance, ...(config.previousAgents ?? []).map((a) => a?.token)]) if (typeof v === 'string' && v.length >= 16) values.add(v)
+  try {
+    for (const b of myBroadcasts()) if (typeof b.key === 'string' && b.key.length >= 16) values.add(b.key)
+  } catch {}
   for (const d of [dir, dirname(dir)]) {
     let names = []
     try {
@@ -259,7 +271,7 @@ function scrub(value, max = 4000) {
   let s = typeof value === 'string' ? value : JSON.stringify(value)
   s = hideHome(s)
   for (const v of exactSecrets) s = s.split(v).join('[redacted]')
-  s = s.replace(URL_CREDENTIALS, '$1[redacted]@').replace(ASSIGNMENT, '$1[redacted]').replace(BEARER, '$1[redacted]')
+  s = s.replace(URL_CREDENTIALS, '$1[redacted]@').replace(LINK_KEY, '$1[redacted]').replace(QUERY_KEY, '$1[redacted]').replace(ASSIGNMENT, '$1[redacted]').replace(BEARER, '$1[redacted]')
   for (const p of SECRET_PATTERNS) s = s.replace(p, '[redacted]')
   return s.length > max ? `${s.slice(0, max)}…` : s
 }
