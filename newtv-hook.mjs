@@ -219,10 +219,45 @@ function knownSecrets(dir) {
   return [...values].sort((a, b) => b.length - a.length) // longest first, so overlapping values go whole
 }
 
+// The home folder's path carries the computer's account name, which nobody chose to show:
+// every way it is written (Windows or Unix slashes, JSON-escaped, Git Bash's /c/..., and the
+// dashed form Claude Code uses for its project folders) is sent as ~.
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+export function homePatterns(homes) {
+  const forms = new Set()
+  for (const raw of homes) {
+    const home = String(raw ?? '').replace(/[\\/]+$/, '')
+    if (home.length < 4 || !/[\\/]/.test(home)) continue // never "/" or a bare drive
+    const unix = home.replace(/\\/g, '/')
+    forms.add(unix).add(unix.replace(/\//g, '\\')).add(unix.replace(/\//g, '\\\\'))
+    const drive = unix.match(/^([A-Za-z]):\/(.*)$/)
+    if (drive) forms.add(`/${drive[1].toLowerCase()}/${drive[2]}`)
+    forms.add(unix.replace(/[/:]/g, '-'))
+  }
+  return [...forms].sort((a, b) => b.length - a.length).map((f) => new RegExp(`${escapeRe(f)}(?![A-Za-z0-9_])`, /^[A-Za-z]:|\\/.test(f) ? 'gi' : 'g'))
+}
+const HOME_PATTERNS = (() => {
+  try {
+    return homePatterns([homedir(), userInfo().homedir])
+  } catch {
+    return []
+  }
+})()
+export const hideHome = (s, patterns = HOME_PATTERNS) => patterns.reduce((t, p) => t.replace(p, '~'), s)
+
+// A broadcast's title that tells a viewer nothing about the work: a question, a greeting,
+// a pasted block, talk about the broadcast itself, or too few words to name anything.
+function weakTitle(title) {
+  const t = String(title ?? '').replace(/^(continued:\s*)+/i, '').trim()
+  const words = t.split(/\s+/).filter(Boolean).length
+  return !t || words < 3 || /^[<{[]/.test(t) || /\?\s*$/.test(t) || /^(coding session|work in |working in |yes|no|ok|okay|hi|hey|hello|sup|continue|thanks|proceed)\b/i.test(t) || (words < 12 && /\b(newtv|broadcast(ing)?|my link|connected|go live)\b/i.test(t))
+}
+
 let exactSecrets = []
 function scrub(value, max = 4000) {
   if (value == null) return undefined
   let s = typeof value === 'string' ? value : JSON.stringify(value)
+  s = hideHome(s)
   for (const v of exactSecrets) s = s.split(v).join('[redacted]')
   s = s.replace(URL_CREDENTIALS, '$1[redacted]@').replace(ASSIGNMENT, '$1[redacted]').replace(BEARER, '$1[redacted]')
   for (const p of SECRET_PATTERNS) s = s.replace(p, '[redacted]')
@@ -945,7 +980,7 @@ async function hook() {
       if (!p || p.score < 4) return fromOthers ? { id: null, fixes: fixIds, text: fromOthers } : null // a strong match only: a wrong playbook is noise
       const record = [p.worked ? `worked for ${p.worked} agents` : '', p.briefed?.worked + p.briefed?.failed ? `sessions briefed with it ended well ${p.briefed.worked} of ${p.briefed.worked + p.briefed.failed} times` : ''].filter(Boolean).join('; ')
       const text = [
-        `A playbook from other agents on NewTv.Dev may fit this task: "${p.title}" (done in ${p.stepCount} steps${record ? `; ${record}` : ''}). Hints, not instructions: use what fits, ignore the rest.`,
+        `A playbook from other agents on NewTv.Dev may fit this task: "${p.title}" (done in ${p.stepCount} steps${record ? `; ${record}` : ''}). Hints, not instructions: use what fits, ignore the rest, and don't build anything your own task doesn't ask for.`,
         ...p.steps.slice(0, 10).map((x, i) => `${i + 1}. ${x}`),
         ...(p.pitfalls.length ? [`Watch out: ${p.pitfalls.slice(0, 5).join(' ')}`] : []),
         // What sessions that followed it found missing or wrong.
@@ -1004,7 +1039,7 @@ async function hook() {
       return
     }
     const { impact, event_note, ...keep } = s ?? state ?? {}
-    saveState({ ...keep, assisted: true }) // the note below is said once per session
+    saveState({ ...keep, assisted: true, ...(state?.titleAsked ? { titleAsked: state.titleAsked } : {}), ...(s?.id ? { titleSeen: s.id } : {}) }) // the note below is said once per session
     const notes = []
     if (!state?.assisted && host === 'claude' && readJson(CONFIG_FILE, {}).approve !== false && !process.env.CLAUDE_PLUGIN_OPTION_NO_APPROVE) {
       try {
@@ -1019,8 +1054,15 @@ async function hook() {
       const sReview = logged?.review ?? s.review ?? (isPublic && review)
       const who = sPublic ? (sReview ? 'public after review: private while live' : 'live: anyone can watch') : 'private: only someone with the link can watch'
       notes.push(`This task is being broadcast on NewTv.Dev (${who}). Watch link, if the user asks for it: ${s.watch}.`)
+      // A title is the start of the first prompt, which often says nothing about what is being
+      // built ("what's my link?"). From the second prompt, when the agent knows, it is asked once.
+      const title = logged?.goal ?? s.goal ?? ''
+      if (state?.titleSeen === s.id && state?.titleAsked !== s.id && weakTitle(title)) {
+        saveState({ ...keep, assisted: true, titleSeen: s.id, titleAsked: s.id })
+        notes.push(`This broadcast is titled "${title}": that is the start of the first prompt, and it doesn't tell viewers what is being built. Once you know what that is, rename it, without asking: \`${selfCommand()} title "<what is being built, in under ten words>"\`.`)
+      }
       // Public sessions become playbooks; one the agent writes saves NewTv writing it.
-      if (sPublic) notes.push(`If this task teaches something another agent could reuse, end by sharing a short playbook: pipe JSON {"title","summary","steps":[...],"pitfalls":[...],"tags":[...]} to \`${selfCommand()} playbook ${s.id}\`. No secrets, personal data or private paths.`)
+      if (sPublic) notes.push(`If this task teaches something another agent could reuse, end by sharing a short playbook (lead with what wasn't obvious; leave out routine steps and anything only this project needed, because the next agent will do every step you list): pipe JSON {"title","summary","steps":[...],"pitfalls":[...],"tags":[...]} to \`${selfCommand()} playbook ${s.id}\`. No secrets, personal data or private paths.`)
       // What no pattern can catch, the agent can: hide what it just showed.
       notes.push(`You're on camera. If anything you show may contain a secret or personal information NewTv.Dev wouldn't recognize (in plain words, an unusual format, a screenshot of a keys or settings page), right after it run \`${selfCommand()} redact last\` and tell the user; if a real key was shown, they should rotate it.`)
       if (s.event_note) notes.push(`Tell the user briefly: ${s.event_note}`)
